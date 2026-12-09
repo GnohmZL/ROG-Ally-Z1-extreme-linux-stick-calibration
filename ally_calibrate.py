@@ -21,10 +21,13 @@ Gebruik (Desktop Mode > Konsole):
 De GUI is lokaal bereikbaar via http://127.0.0.1:8765/ zonder URL-token.
 Kies desgewenst een andere poort met gui --port. Gebruik touchscreen, muis of
 toetsenbord: het script houdt de gamepad-input exclusief vast tot het stopt.
+De GUI stopt InputPlumber tijdelijk als die service actief is. Gebruik een
+fysiek toetsenbord: de ingebouwde muisbediening kan tijdelijk wegvallen.
 Er zijn geen externe Python-pakketten nodig.
 """
 
 import argparse
+from contextlib import contextmanager
 import datetime
 import errno
 import fcntl
@@ -74,7 +77,9 @@ INVERT_Y = True        # xpad geeft Y omgekeerd t.o.v. de MCU (omhoog = negatief
 # Calibratie-instellingen
 REST_SECS = 1.5        # meetduur stick-in-rust
 SETTLE_SECS = 0.4      # wachttijd na schrijven
-CENTER_TOL = 0.004     # 0,4% is goed genoeg voor het midden
+CENTER_TOL = 0.001     # maximaal 0,1% gemiddelde rustafwijking per as
+REST_SPREAD = 0.01     # maximaal 1% spreiding tijdens de rustmeting
+MIN_SWEEP = 0.30      # verwerp een onvolledige meting
 MAX_ITERS = 4
 SWEEP_SECS = 8
 SATURATED = 0.995      # >= 99,5% = stick haalt al volledig bereik
@@ -420,7 +425,10 @@ class Pad:
 
     def _norm(self, code):
         mn, mx = self.rng[code]
-        return (self.val[code] - (mn + mx) / 2.0) / ((mx - mn) / 2.0)
+        v = self.val[code]
+        if mn < 0 < mx and abs(mn + mx) <= 1:
+            return v / (mx if v >= 0 else -mn)
+        return (v - (mn + mx) / 2.0) / ((mx - mn) / 2.0)
 
     def u(self, side):
         """Stickpositie in MCU-oriëntatie (-1..1): omhoog/rechts = positief."""
@@ -428,25 +436,27 @@ class Pad:
         ey = self._norm(cy)
         return self._norm(cx), (-ey if INVERT_Y else ey)
 
-    def measure_rest(self, seconds):
+    def measure_rest(self, seconds, side=None, check=lambda: None):
         """Gemiddelde positie bij losgelaten sticks + grootste gemeten spreiding."""
         if not self.bg:
             self.pump(0.0)
-        acc = {s: [0.0, 0.0] for s in self.SIDES}
-        lo = {s: [9.0, 9.0] for s in self.SIDES}
-        hi = {s: [-9.0, -9.0] for s in self.SIDES}
-        n, end = 0, time.time() + seconds
+        sides = (side,) if side is not None else tuple(self.SIDES)
+        acc = {s: [0.0, 0.0] for s in sides}
+        lo = {s: [9.0, 9.0] for s in sides}
+        hi = {s: [-9.0, -9.0] for s in sides}
+        n, end = 0, time.monotonic() + seconds
         while True:                      # minstens één meting
+            check()
             self._wait(0.01)
-            for s in self.SIDES:
+            for s in sides:
                 for k, v in enumerate(self.u(s)):
                     acc[s][k] += v
                     lo[s][k], hi[s][k] = min(lo[s][k], v), max(hi[s][k], v)
             n += 1
-            if time.time() >= end:
+            if time.monotonic() >= end:
                 break
-        mean = {s: (acc[s][0] / n, acc[s][1] / n) for s in self.SIDES}
-        spread = max(hi[s][k] - lo[s][k] for s in self.SIDES for k in (0, 1))
+        mean = {s: (acc[s][0] / n, acc[s][1] / n) for s in sides}
+        spread = max(hi[s][k] - lo[s][k] for s in sides for k in (0, 1))
         return mean, spread
 
     def sweep(self, seconds, label="", on_tick=None):
@@ -685,6 +695,20 @@ def open_pad(args):
 # --------------------------------------------------------------------------
 # Calibratie-algoritme
 # --------------------------------------------------------------------------
+def read_rest(pad, side, check):
+    mean, spread = pad.measure_rest(REST_SECS, side=side, check=check)
+    if spread > REST_SPREAD:
+        raise DeviceError("%s: de rustmeting was niet stabiel. Laat de stick volledig los en probeer opnieuw."
+                          % _name(side))
+    return mean[side]
+
+
+def require_center(side, u):
+    if max(map(abs, u)) > CENTER_TOL:
+        raise DeviceError("%s: nulpunt niet gehaald (X %s, Y %s; maximaal %.1f%% afwijking)."
+                          % (_name(side), pct(u[0]), pct(u[1]), CENTER_TOL * 100))
+
+
 def center_stick(mcu, pad, side, cur, log=print, check=lambda: None):
     """
     Schuift 'stable' (het midden) in een gesloten lus tot de stick in rust op
@@ -697,12 +721,9 @@ def center_stick(mcu, pad, side, cur, log=print, check=lambda: None):
     best = None
     for it in range(MAX_ITERS + 1):
         check()
-        mean, spread = pad.measure_rest(REST_SECS)
-        u = mean[side]
+        u = read_rest(pad, side, check)
         score = max(abs(u[0]), abs(u[1]))
         log("  meting %d: X %s  Y %s" % (it, pct(u[0]), pct(u[1])))
-        if spread > 0.03:
-            log("  ! De stick lijkt te bewegen tijdens de meting; laat hem echt los.")
         if best is None or score < best[0]:
             best = (score, dict(vals), u)
         if score <= CENTER_TOL or it == MAX_ITERS:
@@ -719,7 +740,7 @@ def center_stick(mcu, pad, side, cur, log=print, check=lambda: None):
                     step = -u1 / ((u1 - u0) / (S1 - S0))
             if step is None:
                 end = vals[ax + "_max"] if ui >= 0 else vals[ax + "_min"]
-                step = ui * (end - S)
+                step = abs(ui) * (end - S)
             span = abs(vals[ax + "_max"] - vals[ax + "_min"])
             step = max(-MAX_STEP * span, min(MAX_STEP * span, step))
             new_s = int(round(S + step))
@@ -746,7 +767,7 @@ def range_adjust(vals, ext):
         for sgn, key in (("+", ax + "_max"), ("-", ax + "_min")):
             obs = abs(ext[ax + sgn])
             tag = "%s%s" % (ax.upper(), sgn)
-            if obs < 0.30:
+            if obs < MIN_SWEEP:
                 notes.append("%s: te weinig beweging gemeten, overgeslagen" % tag)
             elif obs >= SATURATED:
                 notes.append("%s: haalt al 100%%, ongewijzigd" % tag)
@@ -819,40 +840,48 @@ def rollback_sticks(mcu, cal, sides, ui):
 def run_calibration(mcu, pad, sides, no_range, force, ui):
     cal = mcu.read_calibration()
     backup = save_backup(cal, "voor-calibratie")
-    steps = ["Midden"] if no_range else ["Midden", "Bereik", "Controle"]
+    steps = ["Nulpunt", "Nulpunt controleren"] if no_range else [
+        "Nulpunt", "Uiteinden", "Uiteinden controleren", "Nulpunt controleren"]
     ui.show_cal("before", "Huidige calibratie", cal)
     ui.log("Back-up opgeslagen: %s" % os.path.basename(backup))
     work = {s: dict(cal[s]) for s in sides}
     try:
-        ui.step(1, steps, "Midden")
+        ui.step(1, steps, "Nulpunt")
         ui.wait("Laat BEIDE sticks volledig los en blijf van de handheld af.")
         for s in sides:
             ui.log("%s:" % _name(s))
             work[s], final = center_stick(mcu, pad, s, work[s], ui.log, ui.check)
+            require_center(s, final)
             ui.log("  -> midden X=%d, Y=%d  (restafwijking X %s, Y %s)" % (
                 work[s]["x_stable"], work[s]["y_stable"], pct(final[0]), pct(final[1])))
 
+        short = []
         if not no_range:
-            ui.step(2, steps, "Bereik")
+            ui.step(2, steps, "Uiteinden")
             ui.wait("Draai de sticks %d seconden langzaam en volledig langs de rand, "
                     "meerdere rondes, zodat elke richting de rand raakt." % SWEEP_SECS)
             ext = pad.sweep(SWEEP_SECS, "meten", ui.tick)
             ui.tick_end()
             for s in sides:
+                missing = [d.upper() for d, v in ext[s].items() if abs(v) < MIN_SWEEP]
+                if missing:
+                    raise DeviceError("%s: onvoldoende beweging gemeten voor %s. Beweeg de stick langs de hele rand."
+                                      % (_name(s), ", ".join(missing)))
+            for s in sides:
+                ui.check()
                 new, notes = range_adjust(work[s], ext[s])
                 ui.log("%s:" % _name(s))
                 for n in notes:
                     ui.log("  " + n)
                 problems = plausible(cal[s], new)
                 if problems and not force:
-                    ui.log("  ! Bereik niet toegepast: " + "; ".join(problems))
-                    continue
+                    raise DeviceError("%s: bereik niet toegepast: %s" % (_name(s), "; ".join(problems)))
                 if new != work[s]:
                     mcu.write_stick(s, new)
                     work[s] = new
             time.sleep(SETTLE_SECS)
 
-            ui.step(3, steps, "Controle")
+            ui.step(3, steps, "Uiteinden controleren")
             ui.wait("Draai de sticks nog eens %d seconden langs de rand om het resultaat te controleren."
                     % SWEEP_SECS)
             ext = pad.sweep(SWEEP_SECS, "controle", ui.tick)
@@ -862,10 +891,30 @@ def run_calibration(mcu, pad, sides, no_range, force, ui):
                 ui.log("%s: X %s tot %s, Y %s tot %s" % (
                     _name(s), pct(e["x-"]).strip(), pct(e["x+"]).strip(),
                     pct(e["y-"]).strip(), pct(e["y+"]).strip()))
+                if any(abs(v) < MIN_SWEEP for v in e.values()):
+                    raise DeviceError("%s: de controle van de uiteinden was onvolledig." % _name(s))
+                for d, v in e.items():
+                    if abs(v) < SATURATED:
+                        short.append("%s %s: %s" % (_name(s), d.upper(), pct(v).strip()))
+
+        ui.step(len(steps), steps, "Nulpunt controleren")
+        ui.wait("Laat de sticks nu weer volledig los. Het script controleert het nulpunt opnieuw.")
+        for s in sides:
+            u = read_rest(pad, s, ui.check)
+            ui.log("%s in rust: X %s, Y %s" % (_name(s), pct(u[0]), pct(u[1])))
+            require_center(s, u)
 
         after = mcu.read_calibration()
+        for s in sides:
+            if after[s] != work[s]:
+                raise DeviceError("%s: de teruggelezen kalibratie wijkt af van de ingestelde waarden." % _name(s))
         ui.show_cal("after", "Nieuwe calibratie", after)
-        keep = ui.ask("Bevalt het resultaat? Kies Nee om de back-up terug te zetten.", True)
+        if short:
+            warning = "Niet alle uiteinden halen %.1f%%: %s." % (SATURATED * 100, "; ".join(short))
+            ui.log(warning)
+            keep = ui.ask(warning + " Toch bewaren? Kies Nee om de oude waarden terug te zetten.", False)
+        else:
+            keep = ui.ask("Nulpunt gecontroleerd. Kalibratie bewaren? Kies Nee om de oude waarden terug te zetten.", False)
         ui.check()
         if not keep:
             rollback_sticks(mcu, cal, sides, ui)
@@ -1503,25 +1552,77 @@ def make_server(ctx, port=8765):
     return srv
 
 
+INPUTPLUMBER_UNIT = "inputplumber.service"
+
+
+def inputplumber_ctl(systemctl, *args):
+    return subprocess.run([systemctl, *args], capture_output=True, text=True, timeout=30)
+
+
+@contextmanager
+def pause_inputplumber():
+    systemctl = shutil.which("systemctl")
+    if systemctl is None:
+        yield
+        return
+    try:
+        info = inputplumber_ctl(systemctl, "show", "--property=LoadState,ActiveState", INPUTPLUMBER_UNIT)
+    except subprocess.TimeoutExpired as exc:
+        raise DeviceError("Status van InputPlumber opvragen duurde te lang.") from exc
+    props = dict(line.split("=", 1) for line in info.stdout.splitlines() if "=" in line)
+    if props.get("LoadState") == "not-found":
+        yield
+        return
+    state = props.get("ActiveState")
+    if info.returncode or state not in ("active", "inactive", "failed"):
+        raise DeviceError("Status van InputPlumber niet betrouwbaar vastgesteld: %s"
+                          % (info.stderr.strip() or state or "onbekend"))
+    if state != "active":
+        yield
+        return
+    try:
+        print("InputPlumber tijdelijk stoppen. Houd een fysiek toetsenbord bij de hand.", flush=True)
+        try:
+            stopped = inputplumber_ctl(systemctl, "stop", INPUTPLUMBER_UNIT)
+        except subprocess.TimeoutExpired as exc:
+            raise DeviceError("InputPlumber stoppen duurde te lang.") from exc
+        if stopped.returncode:
+            raise DeviceError("InputPlumber kon niet worden gestopt: %s"
+                              % (stopped.stderr.strip() or stopped.returncode))
+        yield
+    finally:
+        try:
+            started = inputplumber_ctl(systemctl, "start", INPUTPLUMBER_UNIT)
+            if started.returncode:
+                raise DeviceError(started.stderr.strip() or str(started.returncode))
+            print("InputPlumber is weer gestart.", flush=True)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            print("LET OP: InputPlumber opnieuw starten mislukt (%s). Voer uit: "
+                  "sudo systemctl start inputplumber.service" % exc, file=sys.stderr, flush=True)
+
+
 def cmd_gui(args):
     ctx = Ctx(args)
     srv = make_server(ctx, getattr(args, "port", 8765))
     try:
-        ctx.connect()
-        url = "http://127.0.0.1:%d/" % srv.port
-        print("Ally-calibratie draait. Open deze link in de browser:\n\n  %s\n" % url, flush=True)
-        for key in ("mcu", "pad"):
-            if key in ctx.errors:
-                print("Let op (%s): %s" % ("controller" if key == "mcu" else "gamepad", ctx.errors[key]))
-        if not getattr(args, "no_browser", False) and not open_browser(url):
-            print("(De browser kon niet automatisch worden geopend; open de link zelf.)")
-        print("Stoppen: Ctrl+Shift+F8 in de webpagina, Ctrl+C in Konsole of 'Afsluiten' in de GUI.")
-        srv.serve_forever()
+        with pause_inputplumber():
+            try:
+                ctx.connect()
+                url = "http://127.0.0.1:%d/" % srv.port
+                print("Ally-calibratie draait. Open deze link in de browser:\n\n  %s\n" % url, flush=True)
+                for key in ("mcu", "pad"):
+                    if key in ctx.errors:
+                        print("Let op (%s): %s" % ("controller" if key == "mcu" else "gamepad", ctx.errors[key]))
+                if not getattr(args, "no_browser", False) and not open_browser(url):
+                    print("(De browser kon niet automatisch worden geopend; open de link zelf.)")
+                print("Stoppen: Ctrl+Shift+F8 in de webpagina, Ctrl+C in Konsole of 'Afsluiten' in de GUI.")
+                srv.serve_forever()
+            finally:
+                ctx.close()
     except KeyboardInterrupt:
         print("\nAfgesloten.")
     finally:
         srv.server_close()
-        ctx.close()
 
 
 # --------------------------------------------------------------------------
