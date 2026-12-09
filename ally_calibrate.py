@@ -80,7 +80,8 @@ SETTLE_SECS = 0.4      # wachttijd na schrijven
 CENTER_TOL = 0.001     # maximaal 0,1% gemiddelde rustafwijking per as
 REST_SPREAD = 0.01     # maximaal 1% spreiding tijdens de rustmeting
 MIN_SWEEP = 0.30      # verwerp een onvolledige meting
-MAX_ITERS = 4
+MAX_ITERS = 10
+REST_ATTEMPTS = 3
 SWEEP_SECS = 8
 SATURATED = 0.995      # >= 99,5% = stick haalt al volledig bereik
 RANGE_MARGIN = 0.985   # zorgt dat de stick net 100% haalt
@@ -695,21 +696,29 @@ def open_pad(args):
 # --------------------------------------------------------------------------
 # Calibratie-algoritme
 # --------------------------------------------------------------------------
-def read_rest(pad, side, check):
-    mean, spread = pad.measure_rest(REST_SECS, side=side, check=check)
-    if spread > REST_SPREAD:
-        raise DeviceError("%s: de rustmeting was niet stabiel. Laat de stick volledig los en probeer opnieuw."
-                          % _name(side))
-    return mean[side]
+def read_rest(pad, side, check, log=print, wait=None):
+    # Stability is variation over time, not distance from zero.
+    for attempt in range(REST_ATTEMPTS):
+        mean, spread = pad.measure_rest(REST_SECS, side=side, check=check)
+        if spread <= REST_SPREAD:
+            return mean[side]
+        if attempt + 1 < REST_ATTEMPTS:
+            log("  Rustmeting schommelt %.1f procentpunt; opnieuw meten." % (spread * 100))
+            if wait is not None:
+                wait("Laat de %s volledig los en bevestig om opnieuw te meten." % _name(side).lower())
+    raise DeviceError("%s: de rustwaarde bleef schommelen (%.1f procentpunt). "
+                      "Dit is geen afwijzing op basis van de grootte van de afwijking."
+                      % (_name(side), spread * 100))
 
 
 def require_center(side, u):
     if max(map(abs, u)) > CENTER_TOL:
-        raise DeviceError("%s: nulpunt niet gehaald (X %s, Y %s; maximaal %.1f%% afwijking)."
+        raise DeviceError("%s: na correctie blijft X %s, Y %s over (doel: maximaal %.1f%%). "
+                          "De vorige waarden worden zo mogelijk teruggezet."
                           % (_name(side), pct(u[0]), pct(u[1]), CENTER_TOL * 100))
 
 
-def center_stick(mcu, pad, side, cur, log=print, check=lambda: None):
+def center_stick(mcu, pad, side, cur, log=print, check=lambda: None, wait=None):
     """
     Schuift 'stable' (het midden) in een gesloten lus tot de stick in rust op
     ~0% staat. Eerste stap uit het model u = (raw - stable)/(max - stable);
@@ -719,9 +728,19 @@ def center_stick(mcu, pad, side, cur, log=print, check=lambda: None):
     vals = dict(cur)
     hist = {"x": [], "y": []}
     best = None
+    previous = None
     for it in range(MAX_ITERS + 1):
         check()
-        u = read_rest(pad, side, check)
+        u = read_rest(pad, side, check, log, wait)
+        if previous is not None and wait is not None and (it == 1 or (
+                max(map(abs, u)) > CENTER_TOL and max(abs(x-y) for x, y in zip(u, previous)) < 0.0005)):
+            wait("Beweeg de %s kort en laat hem vanzelf terugveren. "
+                 "Bevestig pas als je de stick weer volledig hebt losgelaten." % _name(side).lower())
+            u = read_rest(pad, side, check, log, wait)
+        if previous is not None and max(map(abs, u)) > CENTER_TOL and max(
+                abs(x-y) for x, y in zip(u, previous)) < 0.0005:
+            log("  De gemeten invoer reageert niet op de wijziging. Geen grotere correctie op basis van dezelfde meting.")
+            break
         score = max(abs(u[0]), abs(u[1]))
         log("  meting %d: X %s  Y %s" % (it, pct(u[0]), pct(u[1])))
         if best is None or score < best[0]:
@@ -752,7 +771,9 @@ def center_stick(mcu, pad, side, cur, log=print, check=lambda: None):
         if problems:
             log("  ! Wijziging afgebroken: " + "; ".join(problems))
             break
+        check()
         mcu.write_stick(side, vals)
+        previous = u
         time.sleep(SETTLE_SECS)
     if best[1] != vals:
         mcu.write_stick(side, best[1])
@@ -850,7 +871,7 @@ def run_calibration(mcu, pad, sides, no_range, force, ui):
         ui.wait("Laat BEIDE sticks volledig los en blijf van de handheld af.")
         for s in sides:
             ui.log("%s:" % _name(s))
-            work[s], final = center_stick(mcu, pad, s, work[s], ui.log, ui.check)
+            work[s], final = center_stick(mcu, pad, s, work[s], ui.log, ui.check, ui.wait)
             require_center(s, final)
             ui.log("  -> midden X=%d, Y=%d  (restafwijking X %s, Y %s)" % (
                 work[s]["x_stable"], work[s]["y_stable"], pct(final[0]), pct(final[1])))
@@ -900,7 +921,7 @@ def run_calibration(mcu, pad, sides, no_range, force, ui):
         ui.step(len(steps), steps, "Nulpunt controleren")
         ui.wait("Laat de sticks nu weer volledig los. Het script controleert het nulpunt opnieuw.")
         for s in sides:
-            u = read_rest(pad, s, ui.check)
+            u = read_rest(pad, s, ui.check, ui.log, ui.wait)
             ui.log("%s in rust: X %s, Y %s" % (_name(s), pct(u[0]), pct(u[1])))
             require_center(s, u)
 
