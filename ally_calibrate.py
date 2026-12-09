@@ -18,8 +18,10 @@ Gebruik (Desktop Mode > Konsole):
     sudo python3 ally_calibrate.py restore BESTAND
     sudo python3 ally_calibrate.py reset
 
-De GUI is een lokale webpagina (alleen bereikbaar vanaf deze handheld, met een
-geheime sleutel in de link). Er zijn geen externe Python-pakketten nodig.
+De GUI is lokaal bereikbaar via http://127.0.0.1:8765/ zonder URL-token.
+Kies desgewenst een andere poort met gui --port. Gebruik touchscreen, muis of
+toetsenbord: het script houdt de gamepad-input exclusief vast tot het stopt.
+Er zijn geen externe Python-pakketten nodig.
 """
 
 import argparse
@@ -27,12 +29,10 @@ import datetime
 import errno
 import fcntl
 import glob
-import hmac
 import json
 import os
 import pwd
 import re
-import secrets
 import select
 import shutil
 import struct
@@ -41,7 +41,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 # --------------------------------------------------------------------------
 # Constanten (afkomstig uit de hid-asus-ally kernel-driver)
@@ -340,15 +340,25 @@ class Pad:
         self.lost = False
         self._stop = False
         self._thread = None
-        for code in (ABS_X, ABS_Y, ABS_RX, ABS_RY):
-            buf = bytearray(24)
-            fcntl.ioctl(self.fd, EVIOCGABS(code), buf, True)
-            value, mn, mx = struct.unpack("3i", bytes(buf[:12]))
-            self.rng[code], self.val[code] = (mn, mx), value
+        self.exclusive = False
+        try:
+            # Keep the grab on this descriptor for the whole session.
+            fcntl.ioctl(self.fd, EVIOCGRAB, 1)
+            self.exclusive = True
+            for code in (ABS_X, ABS_Y, ABS_RX, ABS_RY):
+                buf = bytearray(24)
+                fcntl.ioctl(self.fd, EVIOCGABS(code), buf, True)
+                value, mn, mx = struct.unpack("3i", bytes(buf[:12]))
+                if mx <= mn:
+                    raise DeviceError("Ongeldig asbereik op %s." % path)
+                self.rng[code], self.val[code] = (mn, mx), value
+        except BaseException:
+            self.close()
+            raise
 
     def pump(self, timeout=0.01):
         select.select([self.fd], [], [], timeout)
-        while True:
+        while not self._stop:
             try:
                 data = os.read(self.fd, EVENT_SIZE * 64)
             except BlockingIOError:
@@ -365,51 +375,48 @@ class Pad:
                 if typ == EV_ABS and code in self.val:
                     self.val[code] = value
 
-    def grabbed_by_other(self):
-        """True als een ander programma (meestal Steam) de gamepad exclusief heeft overgenomen.
-
-        Een exclusieve claim (EVIOCGRAB) blokkeert alle andere lezers: dan komen er hier
-        geen stickwaarden binnen. Wij proberen de claim zelf kort te nemen; lukt dat niet
-        (EBUSY), dan heeft iemand anders hem.
-        """
-        try:
-            fcntl.ioctl(self.fd, EVIOCGRAB, 1)
-        except OSError as exc:
-            return exc.errno == errno.EBUSY
-        try:
-            fcntl.ioctl(self.fd, EVIOCGRAB, 0)
-        except OSError:
-            pass
-        return False
-
     def start_background(self):
         """Lees continu in een thread (nodig voor de GUI)."""
         self.bg = True
 
         def loop():
-            while not self._stop:
-                try:
+            try:
+                while not self._stop:
                     self.pump(0.02)
-                except (DeviceError, OSError, ValueError):
-                    self.lost = True
-                    break
+            except (DeviceError, OSError, ValueError):
+                self.lost = True
+            finally:
+                if self.lost:
+                    self._release()
         self._thread = threading.Thread(target=loop, daemon=True)
         self._thread.start()
 
+    def _release(self):
+        fd, self.fd = self.fd, None
+        if fd is None:
+            return
+        try:
+            if self.exclusive:
+                fcntl.ioctl(fd, EVIOCGRAB, 0)
+        except OSError:
+            pass  # Closing the descriptor also releases the kernel grab.
+        finally:
+            self.exclusive = False
+            os.close(fd)
+
     def close(self):
         self._stop = True
-        if self._thread:
-            self._thread.join(0.5)
-        try:
-            os.close(self.fd)
-        except OSError:
-            pass
+        if self._thread and self._thread.is_alive():
+            self._thread.join()
+        self._release()
 
     def _wait(self, timeout):
         if self.bg:
             time.sleep(timeout)
         else:
             self.pump(timeout)
+        if self.lost or not self.exclusive:
+            raise DeviceError("De exclusieve verbinding met de gamepad is weggevallen.")
 
     def _norm(self, code):
         mn, mx = self.rng[code]
@@ -461,17 +468,45 @@ class Pad:
         return ext
 
 
+def _is_ally_gamepad(path):
+    """Match the input ID or a physical USB ancestor, not the Xbox display name."""
+    node = os.path.realpath("/sys/class/input/" + os.path.basename(path) + "/device")
+    try:
+        with open(os.path.join(node, "id/vendor")) as vendor, \
+             open(os.path.join(node, "id/product")) as product:
+            if int(vendor.read(), 16) == ASUS_VID and int(product.read(), 16) in PID_NAMES:
+                return True
+    except (OSError, ValueError):
+        pass
+    while node != "/":
+        try:
+            with open(os.path.join(node, "idVendor")) as vendor, \
+                 open(os.path.join(node, "idProduct")) as product:
+                return int(vendor.read(), 16) == ASUS_VID and int(product.read(), 16) in PID_NAMES
+        except (OSError, ValueError):
+            node = os.path.dirname(node)
+    return False
+
+
 def connect_pad(path=None):
-    if not path:
-        pads = find_gamepads()
-        if not pads:
-            raise DeviceError("Geen gamepad (evdev) gevonden. Sluit Steam af ('steam -shutdown') "
-                              "en probeer opnieuw, of geef --input /dev/input/eventN op.")
-        path = pads[0][0]
+    pads = dict(find_gamepads())
+    if path is not None:
+        if not isinstance(path, str) or path not in pads:
+            raise DeviceError("Kies een gedetecteerde gamepad via --input /dev/input/eventN.")
+    else:
+        matches = [p for p in pads if _is_ally_gamepad(p)]
+        if len(matches) != 1:
+            choices = ", ".join("%s (%s)" % item for item in pads.items()) or "geen"
+            raise DeviceError("Geen eenduidige ingebouwde Ally-gamepad gevonden. "
+                              "Kies de juiste gamepad met --input /dev/input/eventN. "
+                              "Gedetecteerd: %s." % choices)
+        path = matches[0]
     try:
         return Pad(path)
     except OSError as exc:
-        raise DeviceError("Gamepad %s openen mislukt: %s" % (path, exc))
+        if exc.errno == errno.EBUSY:
+            raise DeviceError(GRAB_HINT) from exc
+        raise DeviceError("Gamepad %s exclusief openen mislukt: %s" % (path, exc)) from exc
 
 
 # --------------------------------------------------------------------------
@@ -644,23 +679,7 @@ def open_mcu(args):
 
 
 def open_pad(args):
-    try:
-        if args.input:
-            return connect_pad(args.input)
-        pads = find_gamepads()
-        if not pads:
-            return connect_pad()
-        if len(pads) > 1:
-            print("Meerdere gamepads gevonden:")
-            for i, (path, name) in enumerate(pads):
-                print("  [%d] %s  (%s)" % (i, name, path))
-            idx = int(input("Kies nummer: ").strip() or "0")
-        else:
-            idx = 0
-        print("Gamepad: %s (%s)" % (pads[idx][1], pads[idx][0]))
-        return connect_pad(pads[idx][0])
-    except DeviceError as exc:
-        sys.exit(str(exc))
+    return connect_pad(args.input)
 
 
 # --------------------------------------------------------------------------
@@ -847,6 +866,7 @@ def run_calibration(mcu, pad, sides, no_range, force, ui):
         after = mcu.read_calibration()
         ui.show_cal("after", "Nieuwe calibratie", after)
         keep = ui.ask("Bevalt het resultaat? Kies Nee om de back-up terug te zetten.", True)
+        ui.check()
         if not keep:
             rollback_sticks(mcu, cal, sides, ui)
         else:
@@ -925,8 +945,6 @@ GRAB_HINT = ("De gamepad is exclusief overgenomen door een ander programma (mees
 
 def cmd_live(args):
     pad = open_pad(args)
-    if pad.grabbed_by_other():
-        print("LET OP: " + GRAB_HINT + "\n")
     print("Live standen (omhoog/rechts = +). Ctrl+C om te stoppen.\n")
     try:
         while True:
@@ -938,18 +956,24 @@ def cmd_live(args):
             sys.stdout.flush()
     except KeyboardInterrupt:
         print()
+    finally:
+        pad.close()
 
 
 def cmd_calibrate(args):
     mcu = open_mcu(args)
-    if mcu.pid != PID_ALLY and not args.force:
-        sys.exit("De begeleide calibratie is alleen opgezet voor de originele ROG Ally (Xbox360-modus).\n"
-                 "Voor de Ally X: gebruik 'status', 'backup', 'restore', 'reset' of 'set'.")
-    pad = open_pad(args)
-    if pad.grabbed_by_other() and not args.force:
-        sys.exit(GRAB_HINT)
-    sides = ["left", "right"] if args.stick == "both" else [args.stick]
-    run_calibration(mcu, pad, sides, args.no_range, args.force, CliUI())
+    try:
+        if mcu.pid != PID_ALLY and not args.force:
+            sys.exit("De begeleide calibratie is alleen opgezet voor de originele ROG Ally (Xbox360-modus).\n"
+                     "Voor de Ally X: gebruik 'status', 'backup', 'restore', 'reset' of 'set'.")
+        pad = open_pad(args)
+        try:
+            sides = ["left", "right"] if args.stick == "both" else [args.stick]
+            run_calibration(mcu, pad, sides, args.no_range, args.force, CliUI())
+        finally:
+            pad.close()
+    finally:
+        mcu.close()
 
 
 # --------------------------------------------------------------------------
@@ -1015,15 +1039,13 @@ class WizardUI:
         with w.cv:
             w.prompt, w.answer = prompt, None
             w.bump()
-            while w.answer is None:
-                if w.cancel:
-                    w.prompt = None
-                    w.bump()
-                    raise CalibrationCancelled()
+            while w.answer is None and not w.cancel:
                 w.cv.wait(0.2)
             answer = w.answer
             w.prompt = None
             w.bump()
+            if w.cancel:
+                raise CalibrationCancelled()
         return answer
 
     def wait(self, msg):
@@ -1061,31 +1083,23 @@ class Ctx:
         self.errors = {}
         self.wiz = Wizard()
         self.thread = None
-        self._probe_t, self._probe_v = 0.0, (False, False)
+        self._steam_t, self._steam = 0.0, False
+        self.closing = False
 
-    def _probe(self, fresh=False):
-        """(gamepad bezet door ander programma, Steam draait) - maximaal elke 2 s opnieuw gemeten."""
-        now = time.time()
-        if fresh or now - self._probe_t > 2.0:
-            self._probe_t = now
-            grabbed = False
-            if self.pad is not None and not self.pad.lost:
-                try:
-                    grabbed = self.pad.grabbed_by_other()
-                except Exception:                      # noqa: BLE001
-                    grabbed = False
+    def _steam_active(self):
+        now = time.monotonic()
+        if now - self._steam_t > 2.0:
+            self._steam_t = now
             try:
-                steam = steam_running()
+                self._steam = steam_running()
             except OSError:
-                steam = False
-            self._probe_v = (grabbed, steam)
-        return self._probe_v
+                self._steam = False
+        return self._steam
 
     # -- verbinding -------------------------------------------------------
     def connect(self, pad_path=None):
         with self.lock:
-            if self.busy:
-                raise Busy("Er loopt een calibratie.")
+            self._need_idle()
             self.errors = {}
             if self.mcu is None:
                 try:
@@ -1108,35 +1122,44 @@ class Ctx:
                 try:
                     path = pad_path or self.args.input
                     self.pad = connect_pad(path)
-                    self.pad.start_background()
+                    try:
+                        self.pad.start_background()
+                    except BaseException:
+                        self.pad.close()
+                        self.pad = None
+                        raise
                     names = dict(find_gamepads())
                     self.pad_name = names.get(self.pad.path, self.pad.path)
                 except DeviceError as exc:
                     self.errors["pad"] = str(exc)
 
     def close(self):
-        self.wiz.cancel = True
+        with self.lock:
+            self.closing = True
         with self.wiz.cv:
+            self.wiz.cancel = True
             self.wiz.cv.notify_all()
-        if self.thread:
-            self.thread.join(6)
-        if self.pad:
-            self.pad.close()
-        if self.mcu:
-            self.mcu.close()
+        try:
+            if self.thread:
+                self.thread.join()
+        finally:
+            if self.pad:
+                self.pad.close()
+            if self.mcu:
+                self.mcu.close()
 
     # -- toestand voor de browser -----------------------------------------
     def state(self):
         with self.lock:
             guided = bool(self.mcu) and (self.mcu.pid == PID_ALLY or self.args.force)
-            pad_ok = self.pad is not None and not self.pad.lost
+            pad_ok = self.pad is not None and self.pad.exclusive and not self.pad.lost
             if self.pad is not None and self.pad.lost and "pad" not in self.errors:
                 self.errors["pad"] = "De gamepad is verdwenen (losgekoppeld of door Steam overgenomen)."
-            grabbed, steam = self._probe()
+            steam = self._steam_active()
             return {
                 "mcu": {"path": self.mcu.path, "guided": guided,
                         "name": PID_NAMES.get(self.mcu.pid, hex(self.mcu.pid))} if self.mcu else None,
-                "pad": {"path": self.pad.path, "name": self.pad_name, "grabbed": grabbed} if pad_ok else None,
+                "pad": {"path": self.pad.path, "name": self.pad_name, "exclusive": True} if pad_ok else None,
                 "steam": steam,
                 "pads": [{"path": p, "name": n} for p, n in find_gamepads()],
                 "errors": dict(self.errors),
@@ -1153,12 +1176,17 @@ class Ctx:
             raise DeviceError("Geen verbinding met de controller. Klik op 'Opnieuw verbinden'.")
 
     def _need_idle(self):
+        if self.closing:
+            raise Busy("Het script wordt afgesloten.")
         if self.busy:
             raise Busy("Er loopt een calibratie. Rond die eerst af of annuleer hem.")
 
     def handle(self, path, body):
         if path == "/api/connect":
-            self.connect(body.get("pad"))
+            self.connect()
+            with self.lock:
+                if self.pad is None or self.pad.lost or not self.pad.exclusive:
+                    raise DeviceError(self.errors.get("pad", "Geen exclusieve gamepadverbinding."))
             return {}
         if path == "/api/backup":
             with self.lock:
@@ -1214,28 +1242,28 @@ class Ctx:
         raise ValueError("Onbekend pad.")
 
     def stop_steam(self):
-        """Sluit Steam af zodat de gamepad vrijkomt, en verbindt daarna opnieuw."""
-        self._need_idle()
-        if not steam_shutdown():
-            raise DeviceError("Steam kon niet automatisch worden afgesloten. Sluit hem zelf af "
-                              "(Steam-pictogram > Steam afsluiten) en klik op 'Opnieuw controleren'.")
-        if self.pad is None or self.pad.lost:      # de gamepad kan opnieuw opduiken
-            end = time.time() + 8
-            while time.time() < end and not find_gamepads():
+        """Sluit Steam af op verzoek en probeer de gamepad exclusief te claimen."""
+        with self.lock:
+            self._need_idle()
+            if not steam_shutdown():
+                raise DeviceError("Steam kon niet automatisch worden afgesloten. Sluit Steam zelf af "
+                                  "en klik op 'Opnieuw controleren'.")
+            self._steam_t = 0.0
+            end = time.monotonic() + 8
+            while True:
+                self.connect()
+                if self.pad is not None and self.pad.exclusive and not self.pad.lost:
+                    return {"released": True}
+                if time.monotonic() >= end:
+                    raise DeviceError(self.errors.get("pad", "De gamepad is nog niet beschikbaar."))
                 time.sleep(0.4)
-        self.connect()
-        grabbed, _ = self._probe(fresh=True)
-        return {"released": self.pad is not None and not self.pad.lost and not grabbed}
 
     def _start_wizard(self, body):
         with self.lock:
             self._need_idle()
             self._need_mcu()
-            if self.pad is None or self.pad.lost:
-                raise DeviceError("Geen gamepad verbonden; die is nodig om de sticks te meten.")
-            if not self.args.force and self.pad.grabbed_by_other():
-                raise DeviceError("Steam (of een ander programma) heeft de gamepad overgenomen, dus de "
-                                  "sticks kunnen niet gemeten worden. Sluit Steam af en probeer opnieuw.")
+            if self.pad is None or self.pad.lost or not self.pad.exclusive:
+                raise DeviceError("Geen exclusieve gamepadverbinding; de sticks kunnen niet worden gemeten.")
             if self.mcu.pid != PID_ALLY and not self.args.force:
                 raise DeviceError("De begeleide calibratie is alleen voor de originele ROG Ally.")
             stick = body.get("stick", "both")
@@ -1274,7 +1302,7 @@ class Ctx:
 
 
 # --------------------------------------------------------------------------
-# GUI: HTTP-server (alleen 127.0.0.1, met geheime sleutel in de link)
+# GUI: HTTP-server (alleen loopback, zonder token in de URL)
 # --------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
     server_version = "AllyCalibrate/2"
@@ -1302,11 +1330,22 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, code=200):
         self._send(code, json.dumps(obj).encode("utf-8"), "application/json; charset=utf-8")
 
-    def _auth(self, query):
-        host = (self.headers.get("Host") or "").lower()
-        if host not in ("127.0.0.1:%d" % self.server.port, "localhost:%d" % self.server.port):
-            return False
-        return hmac.compare_digest((query.get("t") or [""])[0], self.server.token)
+    def _local_host(self):
+        hosts = self.headers.get_all("Host", [])
+        if len(hosts) != 1:
+            return None
+        host = hosts[0].lower()
+        if host in ("127.0.0.1:%d" % self.server.port, "localhost:%d" % self.server.port):
+            return host
+        return None
+
+    def _local_post(self):
+        host = self._local_host()
+        return (host is not None
+                and self.headers.get_all("Origin", []) == ["http://" + host]
+                and self.headers.get("X-Ally-Request") == "1"
+                and self.headers.get_content_type() == "application/json"
+                and not self.headers.get("Transfer-Encoding"))
 
     def _event(self, name, data):
         self.wfile.write(("event: %s\ndata: %s\n\n" % (name, json.dumps(data))).encode("utf-8"))
@@ -1314,8 +1353,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urlsplit(self.path)
-        q = parse_qs(u.query)
-        if not self._auth(q):
+        if not self._local_host():
             return self._send(403, "Geen toegang. Open de link die het script in de terminal toont.".encode(),
                               "text/plain; charset=utf-8")
         ctx = self.server.ctx
@@ -1357,13 +1395,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urlsplit(self.path)
-        if not self._auth(parse_qs(u.query)):
+        if not self._local_post():
             return self._send(403, b"Geen toegang.", "text/plain; charset=utf-8")
         try:
-            n = int(self.headers.get("Content-Length") or 0)
-            if n > 65536:
-                raise ValueError("Verzoek te groot.")
-            body = json.loads(self.rfile.read(n)) if n else {}
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,5}", lengths[0]):
+                raise ValueError("Ongeldige verzoeklengte.")
+            n = int(lengths[0])
+            if not 1 <= n <= 65536:
+                raise ValueError("Ongeldige verzoeklengte.")
+            body = json.loads(self.rfile.read(n))
             if not isinstance(body, dict):
                 raise ValueError("Ongeldig verzoek.")
             if u.path == "/api/quit":
@@ -1449,29 +1490,32 @@ def open_browser(url):
 
 
 def make_server(ctx, port=8765):
+    if not 1 <= port <= 65535:
+        raise ValueError("Kies een poort tussen 1 en 65535.")
     try:
         srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    except OSError:
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            raise DeviceError("Poort %d is bezet. Kies een andere met gui --port." % port) from exc
+        raise
     srv.daemon_threads = True
-    srv.ctx, srv.token, srv.port = ctx, secrets.token_urlsafe(18), srv.server_address[1]
+    srv.ctx, srv.port = ctx, srv.server_address[1]
     return srv
 
 
 def cmd_gui(args):
     ctx = Ctx(args)
-    ctx.connect()
     srv = make_server(ctx, getattr(args, "port", 8765))
-    url = "http://127.0.0.1:%d/?t=%s" % (srv.port, srv.token)
-    print("Ally-calibratie draait. Open deze link in de browser:\n\n  %s\n" % url)
-    for key in ("mcu", "pad"):
-        if key in ctx.errors:
-            print("Let op (%s): %s" % ("controller" if key == "mcu" else "gamepad", ctx.errors[key]))
-    if not getattr(args, "no_browser", False):
-        if not open_browser(url):
-            print("(De browser kon niet automatisch worden geopend; open de link zelf.)")
-    print("Stoppen: Ctrl+C in dit venster, of de knop 'Afsluiten' in de GUI.")
     try:
+        ctx.connect()
+        url = "http://127.0.0.1:%d/" % srv.port
+        print("Ally-calibratie draait. Open deze link in de browser:\n\n  %s\n" % url, flush=True)
+        for key in ("mcu", "pad"):
+            if key in ctx.errors:
+                print("Let op (%s): %s" % ("controller" if key == "mcu" else "gamepad", ctx.errors[key]))
+        if not getattr(args, "no_browser", False) and not open_browser(url):
+            print("(De browser kon niet automatisch worden geopend; open de link zelf.)")
+        print("Stoppen: Ctrl+Shift+F8 in de webpagina, Ctrl+C in Konsole of 'Afsluiten' in de GUI.")
         srv.serve_forever()
     except KeyboardInterrupt:
         print("\nAfgesloten.")
@@ -1593,12 +1637,15 @@ table.cmp{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
   .plots,.grid2,.bak{grid-template-columns:1fr}
 }
 @media (prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
+.quit-hint{font-size:13px;color:var(--mute);margin:0 6px}
+.quit-hint kbd{font-family:var(--mono)}
 </style>
 </head>
 <body>
 <div class="app">
   <nav class="rail" aria-label="Schermen">
     <h1 class="brand">Ally sticks</h1>
+    <small class="quit-hint">Stoppen: <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F8</kbd></small>
     <div class="tabs" role="tablist">
       <button class="tab" role="tab" data-tab="live" aria-selected="true">Live</button>
       <button class="tab" role="tab" data-tab="cal" aria-selected="false">Calibreren</button>
@@ -1623,7 +1670,6 @@ table.cmp{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
 <div id="toast" class="toast" hidden role="status"></div>
 <script>
 'use strict';
-const T = new URLSearchParams(location.search).get('t') || '';
 const $ = (s, r = document) => r.querySelector(s);
 function h(tag, props, ...kids) {
   const e = document.createElement(tag);
@@ -1636,8 +1682,8 @@ function h(tag, props, ...kids) {
   return e;
 }
 async function api(path, body) {
-  const opt = body === undefined ? {} : {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)};
-  const r = await fetch(path + (path.includes('?') ? '&' : '?') + 't=' + encodeURIComponent(T), opt);
+  const opt = body === undefined ? {} : {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Ally-Request': '1'}, body: JSON.stringify(body)};
+  const r = await fetch(path, opt);
   let data = {};
   try { data = await r.json(); } catch (e) { /* geen JSON */ }
   if (!r.ok || data.ok === false) throw new Error(data.error || ('Fout ' + r.status));
@@ -1785,10 +1831,10 @@ function renderStatus() {
   const e = S.errors || {};
   box.append(
     row(!!S.mcu, 'Controller', S.mcu ? S.mcu.name + ' (' + S.mcu.path + ')' : (e.mcu || 'Niet verbonden')),
-    row(!!S.pad && !S.pad.grabbed, 'Gamepad', S.pad ? (S.pad.grabbed ? 'Overgenomen door Steam of een ander programma' : S.pad.name) : (e.pad || 'Niet verbonden')),
+    row(!!S.pad?.exclusive, 'Gamepad', S.pad ? S.pad.name + ' (exclusief in gebruik)' : (e.pad || 'Niet verbonden')),
     h('div', {class: 'rail-btns'},
       h('button', {class: 'btn small', onclick: reconnect}, 'Opnieuw verbinden'),
-      h('button', {class: 'btn small', onclick: quit}, 'Afsluiten')));
+      h('button', {class: 'btn small', 'aria-keyshortcuts': 'Control+Shift+F8', onclick: quit}, 'Afsluiten')));
   renderAlert();
 }
 let alertSig = '';
@@ -1796,7 +1842,6 @@ function renderAlert() {
   const box = $('#alert'), bar = $('#alert-bar'), e = S.errors || {};
   let text = '';
   if (!S.pad) text = (e.pad || 'Er is geen gamepad verbonden.') + (S.steam ? ' Steam draait en kan de gamepad hebben overgenomen.' : '');
-  else if (S.pad.grabbed) text = 'Steam (of een ander programma) heeft de gamepad overgenomen; in Desktop Mode gebruikt Steam hem als muis. Daardoor komen er hier geen stickwaarden binnen. Sluit Steam af om de gamepad vrij te geven. Steam start vanzelf weer als je terugkeert naar Game Mode.';
   box.hidden = !text;
   const sig = text + '|' + !!S.steam;
   if (!text || sig === alertSig) { if (!text) alertSig = ''; return; }
@@ -1810,7 +1855,7 @@ async function stopSteam(btn) {
   btn.disabled = true; btn.textContent = 'Steam wordt afgesloten...';
   try {
     const r = await api('/api/steam/stop', {});
-    toast(r.released ? 'Steam is afgesloten en de gamepad is vrij.' : 'Steam is afgesloten, maar de gamepad lijkt nog bezet. Probeer Opnieuw controleren.', r.released ? 'ok' : 'bad');
+    toast(r.released ? 'Steam is afgesloten. Het script heeft de gamepad exclusief overgenomen.' : 'Steam is afgesloten, maar de gamepad lijkt nog bezet. Probeer Opnieuw controleren.', r.released ? 'ok' : 'bad');
   } catch (e) { toast(e.message, 'bad'); }
   alertSig = '';
   refresh();
@@ -1825,14 +1870,30 @@ async function pollPad() {
 }
 setInterval(pollPad, 3000);
 async function reconnect() {
-  try { await api('/api/connect', {}); toast('Opnieuw verbonden.', 'ok'); } catch (e) { toast(e.message, 'bad'); }
+  try { await api('/api/connect', {}); toast('Gamepad exclusief verbonden.', 'ok'); } catch (e) { toast(e.message, 'bad'); }
   refresh();
 }
-async function quit() {
-  if (!await confirmBox('Afsluiten', 'Het programma stopt. De calibratie in de controller blijft zoals ze nu is.', 'Afsluiten', false)) return;
-  try { await api('/api/quit', {}); } catch (e) { /* server stopt */ }
-  document.body.textContent = 'Afgesloten. Je kunt dit tabblad sluiten.';
+let quitPending = false;
+async function requestQuit() {
+  if (quitPending) return;
+  quitPending = true;
+  try {
+    await api('/api/quit', {});
+    document.body.textContent = 'Het script sluit af. Je kunt dit tabblad sluiten.';
+  } catch (e) {
+    quitPending = false;
+    toast('Afsluiten mislukt: ' + e.message + '. Gebruik zo nodig Ctrl+C in Konsole.', 'bad');
+  }
 }
+async function quit() {
+  if (!await confirmBox('Afsluiten', 'Het programma stopt. Een lopende calibratie wordt geannuleerd.', 'Afsluiten', false)) return;
+  await requestQuit();
+}
+window.addEventListener('keydown', e => {
+  if (e.key !== 'F8' || !e.ctrlKey || !e.shiftKey || e.altKey || e.metaKey || e.isComposing) return;
+  e.preventDefault();
+  if (!e.repeat) void requestQuit();
+}, true);
 
 /* ---------- scherm Live ---------- */
 (function () {
@@ -1884,7 +1945,6 @@ function renderCal() {
   const idle = W.status === 'idle';
   cal.start.hidden = !idle; cal.run.hidden = idle;
   const why = !S.mcu ? 'Geen verbinding met de controller.' : !S.pad ? 'Geen gamepad verbonden; die is nodig om de sticks te meten.' :
-    S.pad.grabbed ? 'De gamepad is overgenomen door Steam; sluit Steam af (zie de melding bovenaan).' :
     !S.mcu.guided ? 'De begeleide calibratie is alleen voor de originele ROG Ally.' : '';
   $('#cal-why').textContent = why; $('#cal-go').disabled = !!why || S.busy;
   if (idle) return;
@@ -2001,7 +2061,7 @@ async function refresh() {
   if (refreshAgain) { refreshAgain = false; refresh(); }
 }
 function connectEvents() {
-  const es = new EventSource('/api/events?t=' + encodeURIComponent(T));
+  const es = new EventSource('/api/events');
   es.addEventListener('live', e => {
     const d = JSON.parse(e.data);
     if (!d) { if (S && S.pad) refresh(); return; }
@@ -2038,7 +2098,7 @@ def build_parser():
     ap.add_argument("--force", action="store_true", help="veiligheidscontroles overslaan")
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("gui", help="GUI openen in de browser (standaard)")
-    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--port", type=int, default=8765, help="lokale TCP-poort (standaard: 8765)")
     p.add_argument("--no-browser", action="store_true", help="browser niet automatisch openen")
     p.set_defaults(fn=cmd_gui)
     sub.add_parser("status", help="toon de huidige calibratie").set_defaults(fn=cmd_status)
